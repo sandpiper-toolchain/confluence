@@ -60,9 +60,12 @@ something later.  When setting up a new node, run both of these scripts.
   Now you can configure the `confluence_config.json` for that device with com port information `"com port": "/dev/[ALIAS]"` or for the example with the Massa: `com port: "/dev/massa_ultrasonic`
 
 - **`scripts/setup_confluence_service.sh`** configures    *confluence* to run as a service on the Raspberry Pi. To use, run as root on the node itself (`sudo ./scripts/setup_confluence_service.sh --user root`) which creates a venv, installs `requirements.txt` into it, scaffolds `credentials.py` from the example if it doesn't exist yet, and
-  installs/enables a `systemd` unit templated with this machine's actual
-  user and paths (rather than the one committed at the repo root, which
-  is one specific deployment's hardcoded values). `--help` for options,
+  installs/enables a `systemd` unit rendered from `confluence.service.template`
+  with this machine's actual user and paths. The unit is written to
+  `/etc/systemd/system/confluence.service`; the template in the repo is not
+  modified. To run with an existing interpreter instead of a new venv, pass
+  `--python /path/to/venv/bin/python`. To preview the unit without root or any
+  changes, pass `--dry-run`. `--help` for all options,
   including `--remote-broker` for the common case where this node doesn't
   run its own Mosquitto but is publishing to an MQTT broker hosted on a different device. 
 

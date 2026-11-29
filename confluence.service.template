@@ -1,0 +1,18 @@
+# Template: do not copy this file into systemd by hand.
+# scripts/setup_confluence_service.sh fills in the @...@ placeholders for the
+# machine it runs on and writes /etc/systemd/system/confluence.service.
+[Unit]
+Description=Confluence MQTT node
+@BROKER_UNIT_LINES@
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@REPO_DIR@
+ExecStart="@PYTHON@" -u confluence_daemon.py
+# The watchdog relies on this: it exits non-zero when serial polling stalls.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
