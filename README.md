@@ -40,14 +40,19 @@ something later.  When setting up a new node, run both of these scripts.
   node.
 
   Run: `./scripts/setup_udev_aliases.sh --list` (no sudo needed) on the node to list
-  serial devices that are currently connected to the node. You should get a response like this: 
+  serial devices that are currently connected to the node, along with any aliases already configured. You should get a response like this: 
 
   ```
   Serial devices currently visible on this machine:
 
-  /dev/ttyUSB1  ID_SERIAL_SHORT=BG00DTH3  ID_USB_INTERFACE_NUM=00
+    /dev/ttyUSB0  ID_SERIAL_SHORT=AV0K9L0C  ID_USB_INTERFACE_NUM=00  alias=fuji_vfd
+    /dev/ttyUSB1  ID_SERIAL_SHORT=BG00DTH3  ID_USB_INTERFACE_NUM=00
 
-  Pass ALIAS=SERIAL or ALIAS=SERIAL:IFNUM pairs to install rules using these.
+  Configured aliases (/etc/udev/rules.d/99-confluence-serial.rules):
+
+    /dev/fuji_vfd  =  AV0K9L0C  ->  /dev/ttyUSB0
+
+  Pass ALIAS=SERIAL or ALIAS=SERIAL:IFNUM pairs to add aliases for the devices above.
   ```
 
   Identify which device is connected to that serial port. If you have multiple serial devices connected, you may want to plug them in one at a time so its easier to identify which is which. To assign that serial port an alias run the command:
@@ -56,6 +61,11 @@ something later.  When setting up a new node, run both of these scripts.
 
   For example, if I'm setting up a Massa ultrasonic distance sensor and I received the port list response shown above I would run the command: 
   `sudo ./scripts/setup_udev_aliases.sh massa_ultrasonic=BG00DTH3`
+
+  Each run adds to the aliases already configured, so you can set up devices one at a time. Passing an existing alias again updates it, and giving a new alias to a port that already has one renames it. To change what is configured:
+
+  - Delete one or more aliases: `sudo ./scripts/setup_udev_aliases.sh --remove [ALIAS]`
+  - Delete every alias and start over: `sudo ./scripts/setup_udev_aliases.sh --replace [ALIAS]=[ID_SERIAL_SHORT]`
 
   Now you can configure the `confluence_config.json` for that device with com port information `"com port": "/dev/[ALIAS]"` or for the example with the Massa: `com port: "/dev/massa_ultrasonic`
 

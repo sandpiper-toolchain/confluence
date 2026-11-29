@@ -10,6 +10,18 @@
 #
 # Usage:
 #   sudo ./setup_udev_aliases.sh <alias>=<ID_SERIAL_SHORT>[:<IF_NUM>] ...
+#   sudo ./setup_udev_aliases.sh --remove <alias> ...
+#   sudo ./setup_udev_aliases.sh --replace <alias>=<ID_SERIAL_SHORT>[:<IF_NUM>] ...
+#   ./setup_udev_aliases.sh --list
+#
+# Aliases are added to the ones already configured. Passing an existing
+# alias again updates it. Giving a new alias to a port that already has one
+# renames it.
+#
+#   --remove   Delete the named aliases and keep the rest.
+#   --replace  Delete every configured alias, then install only these.
+#   --list     Show connected serial devices and configured aliases
+#              (no sudo needed).
 #
 # Examples:
 #   # Single-port cable (e.g. a dedicated USB-RS485 adapter):
@@ -21,83 +33,182 @@
 #     teknic_clearcore=FT9DZBFK:00 \
 #     massa_ultrasonic=FT9DZBFK:01 \
 #     fuji_vfd=FT9DZBFK:02
-#
-# Finding the serial numbers/interface numbers on this machine:
-#   ./setup_udev_aliases.sh --list
-# (no sudo needed for --list; it only reads udev properties)
 
 set -euo pipefail
 
-RULES_FILE=/etc/udev/rules.d/99-confluence-serial.rules
+# The two overrides exist for the tests.
+RULES_FILE="${CONFLUENCE_RULES_FILE:-/etc/udev/rules.d/99-confluence-serial.rules}"
+DEV_DIR="${CONFLUENCE_DEV_DIR:-/dev}"
 
 usage() {
-    grep '^#' "$0" | sed -n '2,/^set -e/p' | sed '$d' | sed 's/^# \{0,1\}//'
+    # Print only the header comment block (line 2 up to the first non-comment).
+    sed -n '2,${/^#/!q;s/^# \{0,1\}//;p}' "$0"
+    exit "${1:-1}"
+}
+
+die() {
+    echo "$*" >&2
     exit 1
 }
 
+# Configured aliases, in file order: alias_order holds the names,
+# alias_spec maps each name to SERIAL or SERIAL:IFNUM.
+alias_order=()
+declare -A alias_spec=()
+
+set_alias() {
+    local name=$1 spec=$2
+    if [ -z "${alias_spec[$name]:-}" ]; then
+        alias_order+=("$name")
+    fi
+    alias_spec[$name]=$spec
+}
+
+unset_alias() {
+    local name=$1 other kept=()
+    for other in "${alias_order[@]}"; do
+        [ "$other" = "$name" ] || kept+=("$other")
+    done
+    alias_order=("${kept[@]}")
+    unset "alias_spec[$name]"
+}
+
+load_rules() {
+    [ -f "$RULES_FILE" ] || return 0
+    local line name spec
+    local name_re='SYMLINK\+="([^"]+)"'
+    local serial_re='ENV\{ID_SERIAL_SHORT\}=="([^"]+)"'
+    local ifnum_re='ENV\{ID_USB_INTERFACE_NUM\}=="([^"]+)"'
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" != \#* ]] || continue
+        [[ "$line" =~ $name_re ]] || continue
+        name=${BASH_REMATCH[1]}
+        [[ "$line" =~ $serial_re ]] || continue
+        spec=${BASH_REMATCH[1]}
+        if [[ "$line" =~ $ifnum_re ]]; then
+            spec+=":${BASH_REMATCH[1]}"
+        fi
+        set_alias "$name" "$spec"
+    done < "$RULES_FILE"
+}
+
+write_rules() {
+    local tmp name spec match
+    # Write beside the target and rename, so a failure never leaves half a file.
+    tmp=$(mktemp "$RULES_FILE.XXXXXX")
+    {
+        echo "# Managed by confluence/scripts/setup_udev_aliases.sh — do not edit by hand."
+        echo "# Use the script to add, change or remove aliases."
+        for name in "${alias_order[@]}"; do
+            spec=${alias_spec[$name]}
+            match="ENV{ID_SERIAL_SHORT}==\"${spec%%:*}\""
+            if [[ "$spec" == *:* ]]; then
+                match+=", ENV{ID_USB_INTERFACE_NUM}==\"${spec#*:}\""
+            fi
+            echo "SUBSYSTEM==\"tty\", $match, SYMLINK+=\"$name\""
+        done
+    } > "$tmp"
+    chmod 644 "$tmp"  # mktemp creates 0600; --list reads this without sudo
+    mv "$tmp" "$RULES_FILE"
+}
+
+# Where /dev/<alias> currently points, or nothing if it doesn't exist.
+alias_target() {
+    if [ -e "$DEV_DIR/$1" ]; then
+        readlink -f "$DEV_DIR/$1"
+    fi
+}
+
 list_candidates() {
+    load_rules
     echo "Serial devices currently visible on this machine:"
     echo
     shopt -s nullglob
-    local found=0
-    for dev in /dev/ttyUSB* /dev/ttyACM*; do
+    local found=0 dev props serial ifnum name line
+    for dev in "$DEV_DIR"/ttyUSB* "$DEV_DIR"/ttyACM*; do
         found=1
-        local serial ifnum
-        serial=$(udevadm info -q property -n "$dev" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p')
-        ifnum=$(udevadm info -q property -n "$dev" 2>/dev/null | sed -n 's/^ID_USB_INTERFACE_NUM=//p')
+        props=$(udevadm info -q property -n "$dev" 2>/dev/null || true)
+        serial=$(sed -n 's/^ID_SERIAL_SHORT=//p' <<< "$props")
+        ifnum=$(sed -n 's/^ID_USB_INTERFACE_NUM=//p' <<< "$props")
+        line="  $dev  ID_SERIAL_SHORT=${serial:-<none>}"
         if [ -n "$ifnum" ]; then
-            echo "  $dev  ID_SERIAL_SHORT=${serial:-<none>}  ID_USB_INTERFACE_NUM=$ifnum"
-        else
-            echo "  $dev  ID_SERIAL_SHORT=${serial:-<none>}"
+            line+="  ID_USB_INTERFACE_NUM=$ifnum"
         fi
+        for name in "${alias_order[@]}"; do
+            if [ "$(alias_target "$name")" = "$(readlink -f "$dev")" ]; then
+                line+="  alias=$name"
+            fi
+        done
+        echo "$line"
     done
     if [ "$found" -eq 0 ]; then
         echo "  (none found — is anything plugged in?)"
     fi
+
     echo
-    echo "Pass ALIAS=SERIAL or ALIAS=SERIAL:IFNUM pairs to install rules using these."
+    echo "Configured aliases ($RULES_FILE):"
+    echo
+    local target
+    for name in "${alias_order[@]}"; do
+        target=$(alias_target "$name")
+        echo "  $DEV_DIR/$name  =  ${alias_spec[$name]}  ->  ${target:-not present}"
+    done
+    if [ "${#alias_order[@]}" -eq 0 ]; then
+        echo "  (none configured)"
+    fi
+    echo
+    echo "Pass ALIAS=SERIAL or ALIAS=SERIAL:IFNUM pairs to add aliases for the devices above."
 }
 
-if [ "${1:-}" = "--list" ] || [ "${1:-}" = "-l" ]; then
-    list_candidates
-    exit 0
-fi
+mode=add
+case "${1:-}" in
+    -h|--help) usage 0 ;;
+    -l|--list) list_candidates; exit 0 ;;
+    --remove) mode=remove; shift ;;
+    --replace) mode=replace; shift ;;
+    -*) echo "Unknown option: $1" >&2; usage ;;
+esac
 
 if [ "$#" -eq 0 ]; then
     usage
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run as root (sudo ./setup_udev_aliases.sh ...) — use --list without sudo to discover devices first." >&2
-    exit 1
+    die "Run as root (sudo ./setup_udev_aliases.sh ...) — use --list without sudo to discover devices first."
 fi
 
-{
-    echo "# Managed by confluence/scripts/setup_udev_aliases.sh — do not edit by hand."
-    echo "# Regenerate with the same arguments if a device or cable changes."
-} > "$RULES_FILE"
+if [ "$mode" != replace ]; then
+    load_rules
+fi
 
-aliases=()
-for arg in "$@"; do
-    if [[ "$arg" != *=* ]]; then
-        echo "Invalid argument '$arg' — expected ALIAS=SERIAL or ALIAS=SERIAL:IFNUM" >&2
-        exit 1
-    fi
-    alias_name="${arg%%=*}"
-    spec="${arg#*=}"
-    serial="${spec%%:*}"
-    if [ -z "$alias_name" ] || [ -z "$serial" ]; then
-        echo "Invalid argument '$arg' — expected ALIAS=SERIAL or ALIAS=SERIAL:IFNUM" >&2
-        exit 1
-    fi
-    if [[ "$spec" == *:* ]]; then
-        ifnum="${spec#*:}"
-        echo "SUBSYSTEM==\"tty\", ENV{ID_SERIAL_SHORT}==\"$serial\", ENV{ID_USB_INTERFACE_NUM}==\"$ifnum\", SYMLINK+=\"$alias_name\"" >> "$RULES_FILE"
-    else
-        echo "SUBSYSTEM==\"tty\", ENV{ID_SERIAL_SHORT}==\"$serial\", SYMLINK+=\"$alias_name\"" >> "$RULES_FILE"
-    fi
-    aliases+=("$alias_name")
-done
+changed=()
+if [ "$mode" = remove ]; then
+    for name in "$@"; do
+        [ -n "$name" ] && [ -n "${alias_spec[$name]:-}" ] ||
+            die "No configured alias named '$name' — see --list. Nothing was changed."
+        unset_alias "$name"
+    done
+else
+    arg_re='^([A-Za-z0-9_.-]+)=([^":= ]+(:[0-9A-Fa-f]+)?)$'
+    existing=("${alias_order[@]}")
+    for arg in "$@"; do
+        [[ "$arg" =~ $arg_re ]] ||
+            die "Invalid argument '$arg' — expected ALIAS=SERIAL or ALIAS=SERIAL:IFNUM. Nothing was changed."
+        name=${BASH_REMATCH[1]}
+        spec=${BASH_REMATCH[2]}
+        # A previously configured alias for this same port is being renamed.
+        for other in "${existing[@]}"; do
+            if [ "$other" != "$name" ] && [ "${alias_spec[$other]:-}" = "$spec" ]; then
+                echo "Note: '$name' replaces '$other', which pointed at the same port ($spec)."
+                unset_alias "$other"
+            fi
+        done
+        set_alias "$name" "$spec"
+        changed+=("$name")
+    done
+fi
+
+write_rules
 
 echo "Wrote $RULES_FILE:"
 cat "$RULES_FILE"
@@ -107,7 +218,10 @@ udevadm control --reload-rules
 udevadm trigger --subsystem-match=tty
 udevadm settle  # trigger only queues events; wait for udevd to finish processing them
 
-echo "Reloaded udev rules. Resulting aliases:"
-for alias_name in "${aliases[@]}"; do
-    ls -l "/dev/$alias_name" 2>&1 || echo "  /dev/$alias_name: not present — check the serial/interface number against --list"
+echo "Reloaded udev rules. Configured aliases:"
+for name in "${alias_order[@]}"; do
+    ls -l "$DEV_DIR/$name" 2>/dev/null || echo "  $DEV_DIR/$name: not present — check the serial/interface number against --list"
 done
+if [ "${#alias_order[@]}" -eq 0 ]; then
+    echo "  (none)"
+fi
